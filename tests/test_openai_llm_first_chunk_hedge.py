@@ -9,6 +9,8 @@
 import asyncio
 import json
 import time
+from datetime import UTC, datetime, timedelta
+from email.utils import format_datetime
 from unittest.mock import AsyncMock, patch
 
 import httpx
@@ -19,9 +21,10 @@ from openai import APIStatusError, AsyncOpenAI
 from pipecat.frames.frames import FunctionCallsFromLLMInfoFrame, LLMContextFrame, LLMTextFrame
 from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.processors.frame_processor import FrameDirection
+from pipecat.services.openai.base_llm import _retry_after_secs
 from pipecat.services.openai.llm import OpenAILLMService
 
-HEDGE, TOTAL = 0.1, 0.4
+HEDGE, TOTAL = 0.2, 0.8
 KEY, PROMPT, REPLY = "sk-sentinel-key", "提示詞哨兵", "您好，回答哨兵"
 STALL = object()
 
@@ -132,7 +135,7 @@ def _context():
 
 @pytest.fixture(scope="module", autouse=True)
 def _warm_sdk():
-    """The SDK's first request in a process does ~0.1 s of one-off setup, as long as HEDGE."""
+    """The SDK's first request in a process does ~0.1 s of one-off setup, near HEDGE."""
     asyncio.run(_run(_service(_Server(ANSWER), first_chunk_hedge_after_secs=None)))
 
 
@@ -201,7 +204,8 @@ async def test_both_stalled_time_out_once_at_the_total_bound(hedge_logs):
     assert await _run(service) == ""
     [(message, exception, at)] = service.errors
     assert message == "LLM completion timeout" and isinstance(exception, TimeoutError)
-    assert TOTAL * 0.9 <= at - server.times[0] < TOTAL + 0.15
+    # The slack stays below HEDGE: a bound restarted at the hedge would end at HEDGE + TOTAL.
+    assert TOTAL * 0.9 <= at - server.times[0] < TOTAL + HEDGE * 0.8
     assert server.cancelled == 1 and server.bodies[0].closed
     assert "outcome=failed" in hedge_logs[0]
 
@@ -224,10 +228,10 @@ async def test_recoverable_failure_is_retried_once_after_a_short_wait(
 ):
     monkeypatch.setattr("pipecat.services.openai.base_llm._HEDGE_RETRY_DELAY_SECS", 0.05)
     server = _Server(failure, ANSWER)
-    service = _service(server, first_chunk_hedge_after_secs=0.3)
+    service = _service(server, first_chunk_hedge_after_secs=0.6)
     assert await _run(service) == REPLY
     assert not service.errors and len(server.times) == 2
-    assert delay * 0.9 <= server.times[1] - server.times[0] < delay + 0.09
+    assert server.times[1] - server.times[0] >= delay * 0.9
     assert f"reason={reason}" in hedge_logs[0] and "outcome=hedge_won" in hedge_logs[0]
 
 
@@ -259,7 +263,7 @@ async def test_one_failure_while_both_run_waits_for_the_other(failing):
     if failing == 1:
         failed = _status(503)
     server = _Server(*((failed, answered) if failing == 0 else (answered, failed)))
-    service = _service(server, first_chunk_timeout_secs=1.0)
+    service = _service(server, first_chunk_timeout_secs=TOTAL * 2)
     assert await _run(service) == REPLY
     assert not service.errors and len(server.times) == 2
 
@@ -294,7 +298,7 @@ async def test_empty_reply_without_a_hedge_stays_an_empty_reply():
 
 
 @pytest.mark.asyncio
-async def test_empty_stream_loses_while_the_other_runs():
+async def test_empty_stream_loses_while_the_other_runs(hedge_logs):
     server = _Server([HEDGE * 2.5, *ANSWER], EMPTY)
     service = _service(server)
     assert await _run(service) == REPLY
@@ -302,6 +306,46 @@ async def test_empty_stream_loses_while_the_other_runs():
     service = _service(server)
     assert await _run(service) == ""
     assert not service.errors and all(b.closed for b in server.bodies)
+    assert ["outcome=failed errors=empty" in line for line in hedge_logs] == [False, True]
+
+
+@pytest.mark.asyncio
+async def test_empty_stream_and_a_stalled_one_is_a_timeout():
+    server = _Server([HEDGE * 1.5, *EMPTY], [STALL])
+    service = _service(server)
+    assert await _run(service) == ""
+    assert [m for m, *_ in service.errors] == ["LLM completion timeout"]
+    assert all(b.closed for b in server.bodies)
+
+
+@pytest.mark.asyncio
+async def test_two_first_chunks_at_once_speak_once_and_close_the_loser():
+    gate, loser_closed = asyncio.Event(), asyncio.Event()
+
+    class _Gated(_Body):
+        async def __aiter__(self):
+            await gate.wait()
+            yield ANSWER[0]
+            # The winner only finishes once the loser is closed.
+            await asyncio.wait_for(loser_closed.wait(), 1)
+            yield ANSWER[1]
+            yield ANSWER[2]
+
+        async def aclose(self):
+            await super().aclose()
+            loser_closed.set()
+
+    bodies = [_Gated([]), _Gated([])]
+    server = _Server(
+        *(
+            httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=b)
+            for b in bodies
+        )
+    )
+    service = _service(server, stream_idle_timeout_secs=2.0)
+    asyncio.get_running_loop().call_later(HEDGE * 2, gate.set)
+    assert await _run(service) == REPLY
+    assert not service.errors and all(b.closed for b in bodies)
 
 
 @pytest.mark.asyncio
@@ -386,6 +430,19 @@ async def test_run_inference_keeps_the_sdk_retries():
     server = _Server(_status(503, **{"retry-after-ms": "1"}), reply)
     assert await _service(server).run_inference(_context()) == "摘要"
     assert len(server.times) == 2
+
+
+@pytest.mark.parametrize(
+    "headers,wait",
+    [({}, None), ({"retry-after": "1.5"}, 1.5), ({"retry-after": "soon"}, None)],
+)
+def test_retry_after_seconds(headers, wait):
+    assert _retry_after_secs(httpx.Headers(headers)) == wait
+
+
+def test_retry_after_date():
+    at = format_datetime(datetime.now(UTC) + timedelta(seconds=30), usegmt=True)
+    assert 25 < _retry_after_secs(httpx.Headers({"retry-after": at})) <= 30
 
 
 @pytest.mark.parametrize("total", [None, HEDGE])

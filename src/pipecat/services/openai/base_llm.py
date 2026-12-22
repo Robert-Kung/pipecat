@@ -271,8 +271,9 @@ class BaseOpenAILLMService(LLMService[OpenAILLMAdapter]):
                 one more. At most two requests are sent per completion (the SDK's
                 own retries are off for these), all within
                 ``first_chunk_timeout_secs``, which must be longer.
-                ``run_inference`` is unaffected. ``None`` (the default) disables
-                it.
+                ``run_inference`` is unaffected; ``retry_on_timeout`` and any
+                override of ``get_chat_completions`` are bypassed. ``None`` (the
+                default) disables it.
             stream_idle_timeout_secs: How long to wait for each later chunk. A
                 stream that stops producing without closing otherwise stays open
                 until the HTTP client's read timeout. ``None`` disables the bound.
@@ -476,6 +477,7 @@ class BaseOpenAILLMService(LLMService[OpenAILLMAdapter]):
         first = asyncio.create_task(_StartedStream.open(client, params))
         attempts, winner = [first], None
         reason, waited, outcome, errors = "slow", 0.0, "cancelled", []
+        empty = None
         try:
             await asyncio.wait({first}, timeout=hedge_after)
             if first.done():
@@ -494,7 +496,6 @@ class BaseOpenAILLMService(LLMService[OpenAILLMAdapter]):
             pending = {t for t in attempts if not t.done()}
             attempts.append(asyncio.create_task(_StartedStream.open(client, params)))
             pending.add(attempts[1])
-            empty = None
             while pending:
                 done, pending = await asyncio.wait(
                     pending,
@@ -523,7 +524,8 @@ class BaseOpenAILLMService(LLMService[OpenAILLMAdapter]):
                 if task is not winner:
                     self._discard_attempt(task)
             if len(attempts) > 1:
-                failures = ",".join(type(e).__name__ for e in errors) or "none"
+                kinds = [type(e).__name__ for e in errors] + (["empty"] if empty else [])
+                failures = ",".join(kinds) or "none"
                 logger.info(
                     f"{self}: first-chunk hedge reason={reason} waited={waited:.2f}s "
                     f"outcome={outcome} errors={failures}"
