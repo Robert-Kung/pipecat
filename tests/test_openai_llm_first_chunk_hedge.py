@@ -310,11 +310,13 @@ async def test_empty_stream_loses_while_the_other_runs(hedge_logs):
 
 
 @pytest.mark.asyncio
-async def test_empty_stream_and_a_stalled_one_is_a_timeout():
+async def test_empty_stream_and_a_stalled_one_is_a_timeout(hedge_logs):
     server = _Server([HEDGE * 1.5, *EMPTY], [STALL])
     service = _service(server)
     assert await _run(service) == ""
     assert [m for m, *_ in service.errors] == ["LLM completion timeout"]
+    # Not "errors=empty": that means both replies were empty, which is no error.
+    assert "outcome=failed errors=TimeoutError,empty" in hedge_logs[0]
     assert all(b.closed for b in server.bodies)
 
 

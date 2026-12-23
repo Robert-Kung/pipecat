@@ -504,7 +504,8 @@ class BaseOpenAILLMService(LLMService[OpenAILLMAdapter]):
                 )
                 if not done:
                     outcome = "failed"
-                    raise TimeoutError
+                    errors.append(TimeoutError())
+                    raise errors[-1]
                 for task in (t for t in attempts if t in done):
                     if task.exception() is not None:
                         errors.append(task.exception())
