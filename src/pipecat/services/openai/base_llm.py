@@ -11,12 +11,16 @@ import json
 from collections.abc import Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from email.utils import parsedate_to_datetime
 from typing import Any
 
 import httpx
 from loguru import logger
 from openai import (
     NOT_GIVEN,
+    APIConnectionError,
+    APIStatusError,
     APITimeoutError,
     AsyncOpenAI,
     AsyncStream,
@@ -45,6 +49,84 @@ from pipecat.services.settings import LLMSettings, _NotGiven, assert_given
 from pipecat.utils.deprecation import deprecated
 from pipecat.utils.text.alnum_utils import has_alnum
 from pipecat.utils.tracing.service_decorators import traced_llm
+
+# First-chunk hedging: the wait before a second request when the first one failed
+# early, and the longest server-requested wait worth honoring within a turn.
+_HEDGE_RETRY_DELAY_SECS = 0.5
+_HEDGE_MAX_RETRY_AFTER_SECS = 2.0
+
+
+def _retry_after_secs(headers: httpx.Headers) -> float | None:
+    """The wait a rate-limited response asks for, or None if it names none."""
+    try:
+        if "retry-after-ms" in headers:
+            return float(headers["retry-after-ms"]) / 1000
+        value = headers.get("retry-after")
+        if value is None:
+            return None
+        try:
+            return float(value)
+        except ValueError:
+            return (parsedate_to_datetime(value) - datetime.now(UTC)).total_seconds()
+    except (ValueError, TypeError):
+        return None
+
+
+def _hedge_after_failure(error: BaseException) -> tuple[str, float] | None:
+    """(reason, wait) for a second request after ``error``, or None to give up."""
+    if isinstance(error, (APIConnectionError, httpx.TransportError)):
+        return "connection", _HEDGE_RETRY_DELAY_SECS
+    if isinstance(error, APIStatusError) and error.status_code >= 500:
+        return "http_5xx", _HEDGE_RETRY_DELAY_SECS
+    if isinstance(error, APIStatusError) and error.status_code == 429:
+        wait = _retry_after_secs(error.response.headers)
+        if wait is None:
+            return "http_429", _HEDGE_RETRY_DELAY_SECS
+        if wait <= _HEDGE_MAX_RETRY_AFTER_SECS:
+            return "http_429", max(0.0, wait)
+    return None
+
+
+class _StartedStream:
+    """A chat completion stream whose first chunk was already read.
+
+    Iterating yields that chunk, then the rest from the same iterator.
+    """
+
+    def __init__(self, stream: AsyncStream[ChatCompletionChunk]):
+        self._stream = stream
+        self._iterator = stream.__aiter__()
+        self._first: ChatCompletionChunk | None = None
+        self.empty = False
+
+    @classmethod
+    async def open(cls, client: AsyncOpenAI, params: dict) -> "_StartedStream":
+        """Send the request and read up to the first chunk; closes itself on failure."""
+        started = cls(await client.chat.completions.create(**params))
+        try:
+            started._first = await started._iterator.__anext__()
+        except StopAsyncIteration:
+            started.empty = True
+        except BaseException:
+            await started.aclose()
+            await started.close()
+            raise
+        return started
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self) -> ChatCompletionChunk:
+        if self._first is not None:
+            chunk, self._first = self._first, None
+            return chunk
+        return await self._iterator.__anext__()
+
+    async def aclose(self):
+        await self._iterator.aclose()
+
+    async def close(self):
+        await self._stream.close()
 
 
 @dataclass
@@ -149,6 +231,7 @@ class BaseOpenAILLMService(LLMService[OpenAILLMAdapter]):
         retry_timeout_secs: float | None = 5.0,
         retry_on_timeout: bool | None = False,
         first_chunk_timeout_secs: float | None = None,
+        first_chunk_hedge_after_secs: float | None = None,
         stream_idle_timeout_secs: float | None = None,
         fallback_user_message: str | None = None,
         **kwargs,
@@ -181,6 +264,16 @@ class BaseOpenAILLMService(LLMService[OpenAILLMAdapter]):
             first_chunk_timeout_secs: How long to wait for the first streamed chunk
                 before ending the completion with an ``LLM completion timeout``
                 error. ``None`` (the default) waits as long as the HTTP client does.
+            first_chunk_hedge_after_secs: When a streamed completion has produced
+                nothing for this long, send the same request once more and use
+                whichever answers first. A first request that fails early with a
+                connection error, a 5xx or a short rate limit is also followed by
+                one more. At most two requests are sent per completion (the SDK's
+                own retries are off for these), all within
+                ``first_chunk_timeout_secs``, which must be longer.
+                ``run_inference`` is unaffected; ``retry_on_timeout`` and any
+                override of ``get_chat_completions`` are bypassed. ``None`` (the
+                default) disables it.
             stream_idle_timeout_secs: How long to wait for each later chunk. A
                 stream that stops producing without closing otherwise stays open
                 until the HTTP client's read timeout. ``None`` disables the bound.
@@ -192,6 +285,12 @@ class BaseOpenAILLMService(LLMService[OpenAILLMAdapter]):
                 messages as-is.
             **kwargs: Additional arguments passed to the parent LLMService.
         """
+        if first_chunk_hedge_after_secs is not None and (
+            first_chunk_timeout_secs is None
+            or first_chunk_timeout_secs <= first_chunk_hedge_after_secs
+        ):
+            raise ValueError("first_chunk_hedge_after_secs needs a longer first_chunk_timeout_secs")
+
         # 1. Initialize default_settings with hardcoded defaults
         default_settings = self.Settings(
             model="gpt-4.1",
@@ -237,6 +336,8 @@ class BaseOpenAILLMService(LLMService[OpenAILLMAdapter]):
         self._retry_timeout_secs = retry_timeout_secs
         self._retry_on_timeout = retry_on_timeout
         self._first_chunk_timeout_secs = first_chunk_timeout_secs
+        self._first_chunk_hedge_after_secs = first_chunk_hedge_after_secs
+        self._hedge_cleanup_tasks: set[asyncio.Task] = set()
         self._stream_idle_timeout_secs = stream_idle_timeout_secs
         self._fallback_user_message = fallback_user_message
         self._full_model_name: str = ""
@@ -324,18 +425,7 @@ class BaseOpenAILLMService(LLMService[OpenAILLMAdapter]):
         Returns:
             Async stream of chat completion chunks.
         """
-        adapter = self.get_llm_adapter()
-        logger.debug(
-            f"{self}: Generating chat from context {adapter.get_messages_for_logging(context)}"
-        )
-
-        params_from_context = adapter.get_llm_invocation_params(
-            context,
-            system_instruction=assert_given(self._settings.system_instruction),
-            convert_developer_to_user=not self.supports_developer_role,
-        )
-
-        params = self.build_chat_completion_params(params_from_context)
+        params = self._chat_completion_params(context)
 
         if self._retry_on_timeout:
             try:
@@ -351,6 +441,118 @@ class BaseOpenAILLMService(LLMService[OpenAILLMAdapter]):
         else:
             chunks = await self._client.chat.completions.create(**params)
             return chunks
+
+    def _chat_completion_params(self, context: LLMContext) -> dict:
+        """The streaming request for ``context``."""
+        adapter = self.get_llm_adapter()
+        logger.debug(
+            f"{self}: Generating chat from context {adapter.get_messages_for_logging(context)}"
+        )
+
+        params_from_context = adapter.get_llm_invocation_params(
+            context,
+            system_instruction=assert_given(self._settings.system_instruction),
+            convert_developer_to_user=not self.supports_developer_role,
+        )
+
+        return self.build_chat_completion_params(params_from_context)
+
+    async def _first_responder(
+        self, context: LLMContext, hedge_after: float, total: float
+    ) -> _StartedStream:
+        """Open the completion, hedged with a second identical request if needed.
+
+        Returns the first stream to produce a chunk. Whatever else was started is
+        cancelled and closed in the background, so it never delays the winner.
+
+        Raises:
+            TimeoutError: ``total`` seconds passed without a chunk.
+            Exception: The last failure, when no request is left to wait for.
+        """
+        loop = asyncio.get_running_loop()
+        params = self._chat_completion_params(context)
+        client = self._client.with_options(max_retries=0)
+        started_at = loop.time()
+        deadline = started_at + total
+        first = asyncio.create_task(_StartedStream.open(client, params))
+        attempts, winner = [first], None
+        reason, waited, outcome, errors = "slow", 0.0, "cancelled", []
+        empty = None
+        try:
+            await asyncio.wait({first}, timeout=hedge_after)
+            if first.done():
+                error = first.exception()
+                if error is None:
+                    winner = first
+                    return first.result()
+                retry = _hedge_after_failure(error)
+                if retry is None or loop.time() + retry[1] >= deadline:
+                    raise error
+                reason, delay = retry
+                errors.append(error)
+                await asyncio.sleep(delay)
+
+            waited = loop.time() - started_at
+            pending = {t for t in attempts if not t.done()}
+            attempts.append(asyncio.create_task(_StartedStream.open(client, params)))
+            pending.add(attempts[1])
+            while pending:
+                done, pending = await asyncio.wait(
+                    pending,
+                    timeout=max(0.0, deadline - loop.time()),
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                if not done:
+                    outcome = "failed"
+                    errors.append(TimeoutError())
+                    raise errors[-1]
+                for task in (t for t in attempts if t in done):
+                    if task.exception() is not None:
+                        errors.append(task.exception())
+                    elif task.result().empty:
+                        empty = task
+                    else:
+                        winner = task
+                        outcome = "first_won" if task is first else "hedge_won"
+                        return task.result()
+            outcome = "failed"
+            if errors:
+                raise errors[-1]
+            winner = empty
+            return empty.result()
+        finally:
+            for task in attempts:
+                if task is not winner:
+                    self._discard_attempt(task)
+            if len(attempts) > 1:
+                kinds = [type(e).__name__ for e in errors] + (["empty"] if empty else [])
+                failures = ",".join(kinds) or "none"
+                logger.info(
+                    f"{self}: first-chunk hedge reason={reason} waited={waited:.2f}s "
+                    f"outcome={outcome} errors={failures}"
+                )
+
+    def _discard_attempt(self, attempt: asyncio.Task):
+        """Cancel a losing request and close its stream, without waiting for it."""
+
+        async def close():
+            attempt.cancel()
+            [result] = await asyncio.gather(attempt, return_exceptions=True)
+            if isinstance(result, _StartedStream):
+                await result.aclose()
+                await result.close()
+
+        task = asyncio.create_task(close())
+        self._hedge_cleanup_tasks.add(task)
+        task.add_done_callback(self._hedge_cleanup_tasks.discard)
+
+    async def _finish_hedge_cleanup(self):
+        await asyncio.gather(*self._hedge_cleanup_tasks, return_exceptions=True)
+
+    async def cleanup(self):
+        """Clean up resources, including requests that lost a first-chunk hedge."""
+        await super().cleanup()
+        await self._finish_hedge_cleanup()
 
     def build_chat_completion_params(self, params_from_context: OpenAILLMInvocationParams) -> dict:
         """Build parameters for chat completion request.
@@ -487,7 +689,12 @@ class BaseOpenAILLMService(LLMService[OpenAILLMAdapter]):
         # covers the request itself: a response whose headers never arrive would
         # otherwise wait for the HTTP client's read timeout.
         first_timeout = self._first_chunk_timeout_secs
-        if first_timeout is None:
+        if self._first_chunk_hedge_after_secs is not None:
+            # The first chunk is already in hand, so no first-chunk wait remains.
+            chunk_stream = await self._first_responder(
+                context, self._first_chunk_hedge_after_secs, first_timeout
+            )
+        elif first_timeout is None:
             chunk_stream = await self.get_chat_completions(context)
         else:
             loop = asyncio.get_running_loop()
